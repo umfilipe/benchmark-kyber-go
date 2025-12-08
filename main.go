@@ -1,15 +1,16 @@
 package main
 
-/*
-#cgo CFLAGS: -I/usr/local/include
-#cgo LDFLAGS: -L/usr/local/lib -loqs -lcrypto -lssl
-*/
-import "C"
+// Removed cgo directives and import "C" to avoid cgo processing during 'go list' / tooling.
+// If you need to link against liboqs via cgo, restore these directives and ensure the C toolchain
+// and required libraries (liboqs, libcrypto, libssl) are installed and discoverable.
 
 import (
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"sync"
 	"time"
 
@@ -158,6 +159,105 @@ func hybridParallelBenchmark(kemName string, poolSize int, tasks int) (avgTime, 
 	return
 }
 
+func runResourceBenchmarkGoroutines(kemName string, goroutines int, iterations int) {
+	dir := "profiles"
+	_ = os.MkdirAll(dir, 0755)
+
+	cpuPath := filepath.Join(dir, fmt.Sprintf("%s_g%d.cpu.prof", kemName, goroutines))
+	cpuF, err := os.Create(cpuPath)
+	if err != nil {
+		log.Printf("Couldn't create CPU profile file %s: %v", cpuPath, err)
+		// proceed without CPU profiling
+	} else {
+		if err := pprof.StartCPUProfile(cpuF); err != nil {
+			log.Printf("StartCPUProfile failed: %v", err)
+			cpuF.Close()
+		} else {
+			// ensure StopCPUProfile will be called later
+			defer func() {
+				pprof.StopCPUProfile()
+				cpuF.Close()
+			}()
+		}
+	}
+
+	var memBefore, memAfter runtime.MemStats
+	runtime.ReadMemStats(&memBefore)
+
+	avg, thr, maxT, minT, p95 := goroutinesBenchmark(kemName, goroutines, iterations)
+
+	// write heap profile
+	heapPath := filepath.Join(dir, fmt.Sprintf("%s_g%d.heap.prof", kemName, goroutines))
+	if hf, err := os.Create(heapPath); err == nil {
+		_ = pprof.WriteHeapProfile(hf)
+		_ = hf.Close()
+	} else {
+		log.Printf("Couldn't create heap profile %s: %v", heapPath, err)
+	}
+
+	runtime.ReadMemStats(&memAfter)
+
+	allocKB := float64(memAfter.Alloc-memBefore.Alloc) / 1024.0
+	totalAllocKB := float64(memAfter.TotalAlloc-memBefore.TotalAlloc) / 1024.0
+	sysKB := float64(memAfter.Sys-memBefore.Sys) / 1024.0
+	numGCDelta := int(memAfter.NumGC - memBefore.NumGC)
+
+	// concise CSV-style line (resource summary + benchmark metrics)
+	fmt.Printf("RESOURCE_GOROUTINES,%s,%d,%d,avg_ms,throughput_ops_s,max_ms,min_ms,p95_ms,alloc_kb,totalloc_kb,sys_kb,numgc\n",
+		kemName, goroutines, iterations)
+	fmt.Printf("RESOURCE_VALUES,%.4f,%.2f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%d\n",
+		avg*1000, thr, maxT*1000, minT*1000, p95*1000,
+		allocKB, totalAllocKB, sysKB, numGCDelta)
+}
+
+// new: run a hybrid-parallel benchmark under CPU profiling and capture MemStats
+func runResourceBenchmarkHybrid(kemName string, poolSize int, tasks int) {
+	dir := "profiles"
+	_ = os.MkdirAll(dir, 0755)
+
+	cpuPath := filepath.Join(dir, fmt.Sprintf("%s_pool%d.cpu.prof", kemName, poolSize))
+	cpuF, err := os.Create(cpuPath)
+	if err != nil {
+		log.Printf("Couldn't create CPU profile file %s: %v", cpuPath, err)
+	} else {
+		if err := pprof.StartCPUProfile(cpuF); err != nil {
+			log.Printf("StartCPUProfile failed: %v", err)
+			cpuF.Close()
+		} else {
+			defer func() {
+				pprof.StopCPUProfile()
+				cpuF.Close()
+			}()
+		}
+	}
+
+	var memBefore, memAfter runtime.MemStats
+	runtime.ReadMemStats(&memBefore)
+
+	avg, thr := hybridParallelBenchmark(kemName, poolSize, tasks)
+
+	heapPath := filepath.Join(dir, fmt.Sprintf("%s_pool%d.heap.prof", kemName, poolSize))
+	if hf, err := os.Create(heapPath); err == nil {
+		_ = pprof.WriteHeapProfile(hf)
+		_ = hf.Close()
+	} else {
+		log.Printf("Couldn't create heap profile %s: %v", heapPath, err)
+	}
+
+	runtime.ReadMemStats(&memAfter)
+
+	allocKB := float64(memAfter.Alloc-memBefore.Alloc) / 1024.0
+	totalAllocKB := float64(memAfter.TotalAlloc-memBefore.TotalAlloc) / 1024.0
+	sysKB := float64(memAfter.Sys-memBefore.Sys) / 1024.0
+	numGCDelta := int(memAfter.NumGC - memBefore.NumGC)
+
+	fmt.Printf("RESOURCE_HYBRID,%s,%d,%d,avg_ms,throughput_ops_s,alloc_kb,totalloc_kb,sys_kb,numgc\n",
+		kemName, poolSize, tasks)
+	fmt.Printf("RESOURCE_VALUES,%.4f,%.2f,%.2f,%.2f,%.2f,%d\n",
+		avg*1000, thr,
+		allocKB, totalAllocKB, sysKB, numGCDelta)
+}
+
 func main() {
 	kemNames := []string{"Kyber512", "Kyber768", "Kyber1024"}
 	concurrencyLevels := []int{1, 5, 10, 20, 50, 100}
@@ -202,6 +302,27 @@ func main() {
 				kem, pool, 500,
 				(sumAvg/float64(repeats))*1000,
 				sumThr/float64(repeats))
+		}
+	}
+
+	// New: resource usage benchmarks (CPU and memory with pprof & MemStats)
+	fmt.Println("\nResource-usage benchmarks (pprof cpu + heap, and MemStats deltas):")
+	// select a small subset or reuse same concurrency levels; keep it relatively quick
+	resourceKemNames := []string{"Kyber512", "Kyber768", "Kyber1024"}
+	resourceConcurrency := []int{1, 10, 50} // adjust as desired
+	resourcePoolSizes := []int{1, 10, 50}
+	resourceIterations := 200
+	resourceTasks := 500
+
+	for _, kem := range resourceKemNames {
+		for _, g := range resourceConcurrency {
+			runResourceBenchmarkGoroutines(kem, g, resourceIterations)
+		}
+	}
+
+	for _, kem := range resourceKemNames {
+		for _, pool := range resourcePoolSizes {
+			runResourceBenchmarkHybrid(kem, pool, resourceTasks)
 		}
 	}
 }
